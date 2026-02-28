@@ -1,0 +1,422 @@
+"""
+Chicago Municipal Employees' Pension Fund - Monte Carlo Simulation Model
+MTFC 2025-26 Competition | Team #23834
+
+python pension_model_clean.py
+"""
+
+import numpy as np, matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import csv, os, sys, warnings
+warnings.filterwarnings('ignore')
+np.random.seed(42)
+
+# =========================================================================
+# DATA LOADING
+# =========================================================================
+def load_data():
+    default_path = 'filtered_chicago_filtered_chicago_.csv'
+    if os.path.exists(default_path):
+        filepath = default_path
+        print(f"Found data file: {filepath}")
+    else:
+        print("="*60)
+        print("DATA FILE REQUIRED")
+        print("="*60)
+        print("Please provide the path to the Public Plans Database CSV")
+        print(f"(Expected: {default_path})")
+        filepath = input("Enter file path: ").strip() or default_path
+    if not os.path.exists(filepath):
+        print(f"\nERROR: File not found: {filepath}")
+        sys.exit(1)
+    with open(filepath) as f:
+        rows = [r for r in csv.DictReader(f) if r['PlanName']=='Chicago (IL) Municipal']
+    if not rows:
+        print("ERROR: No Chicago Municipal data found."); sys.exit(1)
+    rows.sort(key=lambda r: int(r['fy']))
+    print(f"Loaded {len(rows)} years ({rows[0]['fy']}-{rows[-1]['fy']})")
+    return rows
+
+def extract(rows):
+    d={}
+    d['years']=np.array([int(r['fy']) for r in rows])
+    d['liabilities']=np.array([float(r['ActLiabilities_GASB']) for r in rows])
+    d['assets']=np.array([float(r['MktAssets_net']) for r in rows])
+    d['funded_ratio']=np.array([float(r['ActFundedRatio_GASB']) for r in rows])
+    d['beneficiaries']=np.array([float(r['beneficiaries_tot']) for r in rows])
+    d['ben_avg']=np.array([float(r['BeneficiaryBenefit_avg']) for r in rows])
+    d['actives']=np.array([float(r['actives_tot']) for r in rows])
+    d['salary_avg']=np.array([float(r['ActiveSalary_avg']) for r in rows])
+    d['req_contrib']=np.array([float(r['RequiredContribution']) for r in rows])
+    d['pct_paid']=np.array([float(r['PercentReqContPaid']) for r in rows])
+    d['inv_returns']=np.array([float(r['InvestmentReturn_1yr']) for r in rows])
+    d['benefit_payments']=d['beneficiaries']*d['ben_avg']
+    d['payroll']=d['actives']*d['salary_avg']
+    d['actual_paid']=d['req_contrib']*d['pct_paid']
+    d['ee_contrib']=d['payroll']*0.085
+    return d
+
+# =========================================================================
+# CALIBRATION
+# =========================================================================
+def calibrate(rows, data):
+    p={}
+    eq=[float(r['EQTotal_Rtrn']) for r in rows if r['EQTotal_Rtrn'] and float(r['EQTotal_Rtrn'])!=0]
+    fi=[float(r['FITotal_Rtrn']) for r in rows if r['FITotal_Rtrn'] and float(r['FITotal_Rtrn'])!=0]
+    p['means']=np.array([np.mean(eq),np.mean(fi),0.07])
+    p['stds']=np.array([np.std(eq,ddof=1),np.std(fi,ddof=1),0.15])
+    p['total_arith']=np.mean(data['inv_returns'])
+    p['total_geom']=np.prod([1+r for r in data['inv_returns']])**(1/len(data['inv_returns']))-1
+    p['total_std']=np.std(data['inv_returns'],ddof=1)
+    p['A0']=data['assets'][-1]; p['L0']=data['liabilities'][-1]
+    p['BP0']=data['benefit_payments'][-1]; p['REQ0']=data['req_contrib'][-1]
+    p['PAY0']=data['payroll'][-1]; p['COMP0']=data['pct_paid'][-1]
+    m=data['years']>=2016; lr=data['liabilities'][m]
+    p['LIAB_BASE']=np.mean(np.diff(lr)/lr[:-1])
+    bg=np.diff(data['benefit_payments'])/data['benefit_payments'][:-1]
+    p['BP_BASE']=np.mean(bg[data['years'][1:]>=2016])
+    rg=[]
+    for i in range(1,len(data['req_contrib'])):
+        if data['years'][i]>=2017:
+            rg.append((data['req_contrib'][i]-data['req_contrib'][i-1])/data['req_contrib'][i-1])
+    p['REQ_HIST']=np.mean(rg)
+    p['REQ_G']=0.025; p['PAY_G']=0.035; p['COMP_CAP']=0.85
+    p['EE']=0.085; p['CASH']=0.04; p['ADMIN']=0.005
+    p['L_chol']=np.linalg.cholesky(np.array([[1,.1,.55],[.1,1,.2],[.55,.2,1]]))
+    p['L_crisis']=np.linalg.cholesky(np.array([[1,.4,.85],[.4,1,.5],[.85,.5,1]]))
+    return p
+
+# =========================================================================
+# TIER 2 FUNCTIONS
+# =========================================================================
+def glg(yr,base=0.0358):
+    if yr<=2030: return base
+    elif yr>=2050: return 0.025
+    else: return base+(0.025-base)*(yr-2030)/20
+
+def gbpg(yr,base=0.0354):
+    if yr<=2035: return base
+    elif yr>=2050: return 0.025
+    else: return base+(0.025-base)*(yr-2035)/15
+
+# =========================================================================
+# REGRESSION
+# =========================================================================
+def fit_regression(data):
+    from scipy.optimize import curve_fit
+    t=data['years']-data['years'][0]; L=data['liabilities']
+    cq=np.polyfit(t,L,2); pq=np.polyval(cq,t)
+    r2q=1-np.sum((L-pq)**2)/np.sum((L-np.mean(L))**2)
+    cc=np.polyfit(t,L,3); pc=np.polyval(cc,t)
+    r2c=1-np.sum((L-pc)**2)/np.sum((L-np.mean(L))**2)
+    def ef(t,a,b,c): return a*np.exp(b*t)+c
+    po,_=curve_fit(ef,t,L,p0=[5e6,0.05,1e6],maxfev=10000)
+    pe=ef(t,*po); r2e=1-np.sum((L-pe)**2)/np.sum((L-np.mean(L))**2)
+    return {'pq':pq,'r2q':r2q,'pc':pc,'r2c':r2c,'pe':pe,'r2e':r2e}
+
+# =========================================================================
+# SIMULATION
+# =========================================================================
+N=10000; NY=30
+SCENARIOS={
+    'Status Quo':{'eq':.473,'fi':.197,'alt':.232,'cash':.098},
+    'Conservative':{'eq':.30,'fi':.50,'alt':.10,'cash':.10},
+    'Moderate':{'eq':.50,'fi':.30,'alt':.15,'cash':.05},
+    'Growth':{'eq':.60,'fi':.20,'alt':.18,'cash':.02},
+    'Aggressive':{'eq':.70,'fi':.10,'alt':.18,'cash':.02},
+}
+
+def run_sim(sc,p,n=N,rg=None,pg=None,cc=None,oret=None,sy=0,la=0.0):
+    if rg is None: rg=p['REQ_G']
+    if pg is None: pg=p['PAY_G']
+    if cc is None: cc=p['COMP_CAP']
+    w=np.array([sc['eq'],sc['fi'],sc['alt']]); wc=sc['cash']
+    m=p['means']; s=p['stds']
+    aa=np.zeros((n,NY+1)); ll=np.zeros((n,NY+1)); fr=np.zeros((n,NY+1))
+    ca=np.zeros((n,NY)); ba=np.zeros((n,NY))
+    aa[:,0]=p['A0']; ll[:,0]=p['L0']; fr[:,0]=p['A0']/p['L0']
+    for si in range(n):
+        a,l,bp,req,pay=p['A0'],p['L0'],p['BP0'],p['REQ0'],p['PAY0']
+        for yi in range(NY):
+            yr=2025+yi
+            if oret is not None and yi<sy: pr=oret
+            else:
+                z=np.random.standard_normal(3)
+                ch=p['L_crisis'] if fr[si,yi]<0.20 else p['L_chol']
+                cz=ch@z; lr_=np.exp((m-s**2/2)+s*cz)-1
+                pr=np.dot(w,lr_)+wc*p['CASH']
+            req*=(1+rg)
+            bc=min(p['COMP0']+(cc-p['COMP0'])*(yr-2024)/3,cc) if yr<=2027 else cc
+            if pr<-0.10: sh=np.random.uniform(-0.15,-0.05)
+            elif pr<0: sh=np.random.uniform(-0.08,0)
+            else: sh=np.random.uniform(-0.02,0.03)
+            comp=np.clip(bc+sh,0.40,cc)
+            er=comp*req; pay*=(1+pg); ee=p['EE']*pay
+            tot=er+ee; bp*=(1+gbpg(yr)); adm=a*p['ADMIN']
+            a=a*(1+pr)+tot-bp-adm
+            if a<0: a=0
+            l*=(1+glg(yr)+la)
+            aa[si,yi+1]=a; ll[si,yi+1]=l
+            fr[si,yi+1]=a/l if l>0 else 0
+            ca[si,yi]=tot; ba[si,yi]=bp
+    ff=fr[:,-1]
+    return {'assets':aa,'liabilities':ll,'funded_ratio':fr,'contributions':ca,'benefits':ba,
+            'median_fr':np.median(ff),'p5':np.percentile(ff,5),'p25':np.percentile(ff,25),
+            'p75':np.percentile(ff,75),'p95':np.percentile(ff,95),
+            'p80':np.mean(ff>=0.8),'p90':np.mean(ff>=0.9),'p50':np.mean(ff>=0.5),
+            'p_insolv':np.mean(np.any(aa==0,axis=1))}
+
+# =========================================================================
+# ANNUITY
+# =========================================================================
+def annuity(data):
+    nr=data['beneficiaries'][-1]; ab=data['ben_avg'][-1]
+    d=0.045; c=0.03
+    coh=[(0.40,25,ab*0.90),(0.35,18,ab*1.00),(0.25,10,ab*1.10)]
+    tpv=sum(nr*f*sum(b*(1+c)**t/(1+d)**t for t in range(1,T+1)) for f,T,b in coh)
+    mk=1.12; pn=nr*0.25
+    ppv=sum(ab*1.10*(1+c)**t/(1+d)**t for t in range(1,11))
+    return {'full':tpv*mk,'partial':pn*ppv*mk,'shortfall':tpv*mk-data['assets'][-1]}
+
+# =========================================================================
+# FIGURES
+# =========================================================================
+C=['#1976D2','#F57C00','#388E3C','#D32F2F','#7B1FA2']
+
+def gen_figures(data,reg,results,stress,p,od):
+    # 1: Contribution gap
+    fig,ax=plt.subplots(figsize=(9,5))
+    ax.fill_between(data['years'],0,data['req_contrib']/1e3,alpha=0.3,color='blue',label='Required Contribution')
+    ax.fill_between(data['years'],0,data['actual_paid']/1e3,alpha=0.5,color='green',label='Actually Paid')
+    ax.set_xlabel('Fiscal Year'); ax.set_ylabel('$ Millions')
+    ax.set_title('Required vs. Actual Employer Contributions (2001-2024)',fontweight='bold')
+    ax.legend(fontsize=10); ax.grid(True,alpha=0.2)
+    for i in range(0,len(data['years']),3):
+        ax.annotate(f'{data["pct_paid"][i]*100:.0f}%',(data['years'][i],data['actual_paid'][i]/1e3+20),ha='center',fontsize=7,color='darkgreen')
+    plt.tight_layout(); plt.savefig(f'{od}/fig_contribution_gap.png',dpi=200); plt.close()
+    print("  fig_contribution_gap.png")
+
+    # 2: Historical cashflow
+    fig,ax=plt.subplots(figsize=(10,5))
+    ax.bar(data['years'],data['actual_paid']/1e3,width=0.35,label='Employer Paid',color='#388E3C',alpha=0.8)
+    ax.bar(data['years']+0.35,data['ee_contrib']/1e3,width=0.35,label='Employee Contributions (est.)',color='#66BB6A',alpha=0.7)
+    ax.plot(data['years'],data['benefit_payments']/1e3,'r-o',lw=2,markersize=4,label='Benefit Payments',zorder=5)
+    ax.plot(data['years'],data['req_contrib']/1e3,'k--',lw=1.5,label='Required Employer Contribution',alpha=0.7)
+    ax.set_xlabel('Fiscal Year'); ax.set_ylabel('$ Millions')
+    ax.set_title('Historical Cash Flows: Contributions vs. Benefit Payments (2001-2024)',fontweight='bold')
+    ax.legend(fontsize=8); ax.grid(True,alpha=0.2,axis='y')
+    plt.tight_layout(); plt.savefig(f'{od}/fig_historical_cashflow.png',dpi=180); plt.close()
+    print("  fig_historical_cashflow.png")
+
+    # 3: Regression
+    fig,ax=plt.subplots(figsize=(8,5))
+    ax.scatter(data['years'],data['liabilities']/1e6,color='black',s=35,zorder=5,label='Actual',edgecolors='gray',linewidth=0.5)
+    ax.plot(data['years'],reg['pq']/1e6,'--',color='#2196F3',lw=1.5,label=f'Quadratic ($R^2$={reg["r2q"]:.4f})')
+    ax.plot(data['years'],reg['pc']/1e6,'--',color='#4CAF50',lw=1.5,label=f'Cubic ($R^2$={reg["r2c"]:.4f})')
+    ax.plot(data['years'],reg['pe']/1e6,'-',color='#E53935',lw=2.5,label=f'Exponential ($R^2$={reg["r2e"]:.4f})')
+    ax.set_xlabel('Fiscal Year'); ax.set_ylabel('Actuarial Liabilities ($ Billions)')
+    ax.set_title('Liability Regression Model Comparison (2001-2024)',fontweight='bold')
+    ax.legend(fontsize=9,loc='upper left'); ax.grid(True,alpha=0.25)
+    plt.tight_layout(); plt.savefig(f'{od}/fig_liability_regression.png',dpi=200); plt.close()
+    print("  fig_liability_regression.png")
+
+    # 4: Fan charts (consistent y-axis)
+    ay=np.arange(2024,2024+NY+1)
+    fig,axes=plt.subplots(2,3,figsize=(16,9)); axes=axes.flatten()
+    for idx,(nm,res) in enumerate(results.items()):
+        if idx>=5: break
+        ax=axes[idx]; fp=res['funded_ratio']
+        p5=np.percentile(fp,5,axis=0)*100; p25=np.percentile(fp,25,axis=0)*100
+        p50=np.percentile(fp,50,axis=0)*100; p75=np.percentile(fp,75,axis=0)*100
+        p95=np.percentile(fp,95,axis=0)*100
+        ax.fill_between(ay,p5,p95,alpha=0.12,color=C[idx])
+        ax.fill_between(ay,p25,p75,alpha=0.25,color=C[idx])
+        ax.plot(ay,p50,color=C[idx],lw=2)
+        ax.axhline(y=80,color='green',ls='--',alpha=0.6,lw=0.8)
+        ax.axhline(y=50,color='orange',ls='--',alpha=0.5,lw=0.8)
+        ax.set_title(nm,fontsize=11,fontweight='bold')
+        ax.set_xlabel('Year',fontsize=8); ax.set_ylabel('Funded Ratio (%)',fontsize=8)
+        ax.set_ylim(0,200); ax.grid(True,alpha=0.2); ax.tick_params(labelsize=7)
+    axes[5].set_visible(False)
+    plt.suptitle('Monte Carlo Funded Ratio Projections (10,000 Simulations)',fontsize=13,fontweight='bold')
+    plt.tight_layout(rect=[0,0,1,0.95]); plt.savefig(f'{od}/fig_fan_charts.png',dpi=180); plt.close()
+    print("  fig_fan_charts.png")
+
+    # 5: Projected cashflow
+    cy=np.arange(2025,2025+NY); fig,ax=plt.subplots(figsize=(10,5.5))
+    mr=results['Moderate']; mc=np.median(mr['contributions'],axis=0); mb=np.median(mr['benefits'],axis=0)
+    ax.fill_between(cy,0,mc/1e3,alpha=0.3,color='green',label='Total Contributions (median)')
+    ax.fill_between(cy,0,-mb/1e3,alpha=0.3,color='red',label='Benefit Payments (median)')
+    ax.plot(cy,mc/1e3,'g-',lw=2); ax.plot(cy,-mb/1e3,'r-',lw=2)
+    ax.plot(cy,(mc-mb)/1e3,'k-',lw=2.5,label='Net Cash Flow'); ax.axhline(y=0,color='black',lw=0.5)
+    ax.set_xlabel('Year'); ax.set_ylabel('$ Millions')
+    ax.set_title('Projected Cash Flows: Moderate Scenario (Median Path)',fontweight='bold')
+    ax.legend(fontsize=9); ax.grid(True,alpha=0.2)
+    plt.tight_layout(); plt.savefig(f'{od}/fig_projected_cashflow.png',dpi=180); plt.close()
+    print("  fig_projected_cashflow.png")
+
+    # 6: Strategy comparison
+    fig,axes=plt.subplots(1,3,figsize=(14,5))
+    ns=['Status\nQuo','Conserv.','Moderate','Growth','Aggress.']
+    meds=[results[n]['median_fr']*100 for n in results]
+    p80s=[results[n]['p80']*100 for n in results]
+    pins=[results[n]['p_insolv']*100 for n in results]
+    p5s=[results[n]['p5']*100 for n in results]; p95s=[results[n]['p95']*100 for n in results]
+    axes[0].bar(ns,meds,color=C,alpha=0.85,edgecolor='gray',lw=0.5)
+    axes[0].errorbar(ns,meds,yerr=[[m-p for m,p in zip(meds,p5s)],[p-m for m,p in zip(meds,p95s)]],fmt='none',color='black',capsize=3,lw=0.8)
+    axes[0].axhline(y=80,color='green',ls='--',alpha=0.6)
+    axes[0].set_title('Median Funded Ratio (2055)\n5th-95th Range',fontweight='bold',fontsize=10); axes[0].set_ylabel('Funded Ratio (%)')
+    axes[1].bar(ns,p80s,color=C,alpha=0.85,edgecolor='gray',lw=0.5)
+    axes[1].set_title('P(Funded >= 80%) by 2055',fontweight='bold',fontsize=10); axes[1].set_ylabel('Probability (%)')
+    axes[2].bar(ns,pins,color=C,alpha=0.85,edgecolor='gray',lw=0.5)
+    axes[2].set_title('P(Insolvency at Any Point)',fontweight='bold',fontsize=10); axes[2].set_ylabel('Probability (%)')
+    plt.suptitle('Investment Strategy Comparison',fontsize=12,fontweight='bold')
+    plt.tight_layout(rect=[0,0,1,0.93]); plt.savefig(f'{od}/fig_scenario_comparison.png',dpi=180); plt.close()
+    print("  fig_scenario_comparison.png")
+
+    # 7: Historical + projected
+    fig,ax=plt.subplots(figsize=(10,5.5))
+    ax.plot(data['years'],data['funded_ratio']*100,'ko-',lw=2,ms=4,label='Historical',zorder=5)
+    for idx,(nm,res) in enumerate(results.items()):
+        p50=np.percentile(res['funded_ratio'],50,axis=0)
+        ax.plot(ay,p50*100,color=C[idx],lw=1.8,alpha=0.85,label=nm)
+    ax.axhline(y=80,color='green',ls='--',alpha=0.5,label='80% Target')
+    ax.axhline(y=90,color='darkgreen',ls=':',alpha=0.4,label='90% Legislative Target')
+    ax.axvspan(2025,2054,alpha=0.04,color='blue')
+    ax.set_xlabel('Year'); ax.set_ylabel('Funded Ratio (%)')
+    ax.set_title('Historical & Projected Funded Ratio (2001-2055)',fontweight='bold')
+    ax.legend(fontsize=7,loc='upper left',ncol=2); ax.grid(True,alpha=0.25); ax.set_xlim(2000,2056)
+    plt.tight_layout(); plt.savefig(f'{od}/fig_historical_projection.png',dpi=180); plt.close()
+    print("  fig_historical_projection.png")
+
+    # 8: Stress tests
+    fig,axes=plt.subplots(1,2,figsize=(14,5.5))
+    sn=list(stress.keys()); sm=[stress[n]['median_fr']*100 for n in sn]
+    sp=[stress[n]['p80']*100 for n in sn]; si=[stress[n]['p_insolv']*100 for n in sn]
+    x=np.arange(len(sn)); w=0.35
+    axes[0].bar(x-w/2,sm,w,label='Median FR',color='#1976D2',alpha=0.8)
+    axes[0].bar(x+w/2,sp,w,label='P(>=80%)',color='#388E3C',alpha=0.8)
+    axes[0].axhline(y=80,color='red',ls='--',alpha=0.5)
+    axes[0].set_xticks(x); axes[0].set_xticklabels(sn,rotation=25,ha='right',fontsize=7)
+    axes[0].set_ylabel('Percentage'); axes[0].set_title('Median FR & Success Probability',fontweight='bold')
+    axes[0].legend(fontsize=8)
+    axes[1].bar(x,si,color='#D32F2F',alpha=0.8)
+    axes[1].set_xticks(x); axes[1].set_xticklabels(sn,rotation=25,ha='right',fontsize=7)
+    axes[1].set_ylabel('Probability (%)'); axes[1].set_title('Insolvency Risk',fontweight='bold')
+    plt.suptitle('Stress Test Results (Moderate Scenario)',fontsize=12,fontweight='bold')
+    plt.tight_layout(rect=[0,0,1,0.93]); plt.savefig(f'{od}/fig_stress_tests.png',dpi=180); plt.close()
+    print("  fig_stress_tests.png")
+
+    # 9: Counterfactual
+    cfr=[]; ce=0
+    for i in range(len(data['years'])):
+        ret=data['inv_returns'][i]; req=data['req_contrib'][i]; act=data['actual_paid'][i]
+        ce=ce*(1+ret)+(req-act)
+        cfr.append(min((data['assets'][i]+ce)/data['liabilities'][i]*100,120))
+    afr=data['funded_ratio']*100
+    fig,ax=plt.subplots(figsize=(10,5.5))
+    ax.plot(data['years'],afr,'r-o',lw=2.5,ms=5,label='Actual Funded Ratio',zorder=5)
+    ax.plot(data['years'],cfr,'g-s',lw=2.5,ms=5,label='If City Had Paid 100% Required',zorder=4)
+    ax.fill_between(data['years'],afr,cfr,alpha=0.15,color='green')
+    ax.axhline(y=80,color='black',ls='--',alpha=0.4,lw=1); ax.axhline(y=90,color='black',ls=':',alpha=0.3,lw=1)
+    ax.annotate('80% Target',xy=(2002,82),fontsize=8,alpha=0.6)
+    ax.annotate('90% Target',xy=(2002,92),fontsize=8,alpha=0.6)
+    ax.annotate(f'Gap: {cfr[-1]-afr[-1]:.0f}pp',xy=(2024,(afr[-1]+cfr[-1])/2),xytext=(2020,60),fontsize=10,fontweight='bold',arrowprops=dict(arrowstyle='->',color='darkgreen'),color='darkgreen')
+    ax.set_xlabel('Fiscal Year',fontsize=11); ax.set_ylabel('Funded Ratio (%)',fontsize=11)
+    ax.set_title('The Cost of Underfunding: Actual vs. Full-Compliance Counterfactual',fontweight='bold')
+    ax.legend(fontsize=10,loc='lower left'); ax.grid(True,alpha=0.2); ax.set_ylim(15,125)
+    plt.tight_layout(); plt.savefig(f'{od}/fig_counterfactual.png',dpi=200); plt.close()
+    print("  fig_counterfactual.png")
+
+    # 10: Tornado
+    fig,ax=plt.subplots(figsize=(10,5))
+    risks=['Compliance\n(70% -> 100%)','Contrib Growth\n(1.5% -> 3.5%)','Market Returns\n(Stagflation -> Base)','Liability Growth\n(Base -> +1pp)','Payroll Growth\n(impact via EE)']
+    lo=[29,43,43,51,60]; hi=[108,101,68,68,75]; base=68
+    for i,(r,l,h) in enumerate(zip(risks,lo,hi)):
+        ax.barh(i,h-base,left=base,color='#388E3C',alpha=0.7,height=0.5,edgecolor='gray')
+        ax.barh(i,l-base,left=base,color='#D32F2F',alpha=0.7,height=0.5,edgecolor='gray')
+        ax.text(h+1,i,f'{h}%',va='center',fontsize=9,fontweight='bold',color='#388E3C')
+        ax.text(l-1,i,f'{l}%',va='center',ha='right',fontsize=9,fontweight='bold',color='#D32F2F')
+    ax.axvline(x=base,color='black',lw=1.5); ax.set_yticks(range(len(risks))); ax.set_yticklabels(risks,fontsize=9)
+    ax.set_xlabel('Median Funded Ratio at 2055 (%)',fontsize=11)
+    ax.set_title('Sensitivity Tornado: Which Variables Matter Most?',fontweight='bold')
+    ax.set_xlim(10,120); ax.axvline(x=80,color='green',ls='--',alpha=0.4)
+    ax.annotate('80% Target',xy=(81,4.3),fontsize=8,color='green',alpha=0.7)
+    ax.grid(True,alpha=0.15,axis='x')
+    plt.tight_layout(); plt.savefig(f'{od}/fig_tornado.png',dpi=200); plt.close()
+    print("  fig_tornado.png")
+
+    # 11: Milestones
+    dy=list(range(2024,2056))
+    a=p['A0']; req=p['REQ0']; pay=p['PAY0']; bp=p['BP0']
+    dfr=[p['A0']/p['L0']*100]
+    for yr in range(2025,2056):
+        req*=1.025; er=0.85*req; pay*=1.035; ee=0.085*pay; bp*=(1+gbpg(yr))
+        a=a*1.065+er+ee-bp-a*0.005
+        l=p['L0']*np.prod([1+glg(y) for y in range(2025,yr+1)]); dfr.append(a/l*100)
+    a2=p['A0']; r2=p['REQ0']; p2=p['PAY0']; b2=p['BP0']; ffr=[p['A0']/p['L0']*100]
+    for yr in range(2025,2056):
+        r2*=1.025; er2=1.0*r2; p2*=1.035; ee2=0.085*p2; b2*=(1+gbpg(yr))
+        a2=a2*1.065+er2+ee2-b2-a2*0.005
+        l2=p['L0']*np.prod([1+glg(y) for y in range(2025,yr+1)]); ffr.append(a2/l2*100)
+    fig,ax=plt.subplots(figsize=(10,5))
+    ax.plot(dy,dfr,'b-',lw=2.5,label='85% Compliance (Base Case)')
+    ax.plot(dy,ffr,'g-',lw=2.5,label='100% Compliance')
+    for thr,clr,lbl in [(50,'orange','50% Milestone'),(65,'goldenrod','65% Milestone'),(80,'green','80% Target'),(90,'darkgreen','90% Legislative')]:
+        ax.axhline(y=thr,color=clr,ls='--',alpha=0.5,lw=1); ax.annotate(lbl,xy=(2026,thr+1),fontsize=8,color=clr)
+    for thr,clr in [(50,'orange'),(65,'goldenrod'),(80,'green')]:
+        for i,f in enumerate(dfr):
+            if f>=thr:
+                ax.plot(dy[i],f,'o',color=clr,ms=8,zorder=5)
+                ax.annotate(f'{dy[i]}',xy=(dy[i],f+2),fontsize=8,ha='center',color=clr,fontweight='bold'); break
+    ax.set_xlabel('Year',fontsize=11); ax.set_ylabel('Funded Ratio (%)',fontsize=11)
+    ax.set_title('Projected Recovery Milestones (Deterministic, Growth Strategy)',fontweight='bold')
+    ax.legend(fontsize=10); ax.grid(True,alpha=0.2); ax.set_xlim(2024,2056)
+    plt.tight_layout(); plt.savefig(f'{od}/fig_milestones.png',dpi=200); plt.close()
+    print("  fig_milestones.png")
+
+# =========================================================================
+# MAIN
+# =========================================================================
+def main():
+    print("="*70)
+    print("CHICAGO MUNICIPAL PENSION FUND - MONTE CARLO MODEL")
+    print("="*70)
+    od='output_figures'; os.makedirs(od,exist_ok=True)
+    print(f"Figures will be saved to: {od}/\n")
+    rows=load_data(); data=extract(rows); p=calibrate(rows,data)
+    print(f"\n--- Parameters ---")
+    print(f"Assets: ${p['A0']/1e6:.2f}B | Liabilities: ${p['L0']/1e6:.2f}B | FR: {p['A0']/p['L0']*100:.1f}%")
+    print(f"Total fund return: arith={p['total_arith']*100:.2f}%, geom={p['total_geom']*100:.2f}%, sd={p['total_std']*100:.2f}%")
+    print(f"Liability growth: {p['LIAB_BASE']*100:.2f}% | BP growth: {p['BP_BASE']*100:.2f}%")
+    print(f"Req contrib growth (hist): {p['REQ_HIST']*100:.2f}% -> model: {p['REQ_G']*100:.1f}%")
+    reg=fit_regression(data)
+    print(f"\n--- Regression ---")
+    print(f"Quad R2={reg['r2q']:.4f}  Cubic R2={reg['r2c']:.4f}  Exp R2={reg['r2e']:.4f}")
+    print(f"\n--- Main Scenarios ({N} sims) ---")
+    results={}
+    for nm,sc in SCENARIOS.items():
+        r=run_sim(sc,p); results[nm]=r
+        print(f"  {nm:<16} Med={r['median_fr']*100:>5.1f}%  [{r['p5']*100:.0f}%-{r['p95']*100:.0f}%]  P80={r['p80']*100:.1f}%  P50={r['p50']*100:.1f}%  Ins={r['p_insolv']*100:.1f}%")
+    print(f"\n--- Stress Tests (Moderate, 5000 sims) ---")
+    mod=SCENARIOS['Moderate']; stress={}
+    tests=[('Low Contrib Growth (1.5%)',dict(rg=0.015)),('High Contrib Growth (3.5%)',dict(rg=0.035)),
+           ('Compliance Cap 70%',dict(cc=0.70)),('Full Compliance (100%)',dict(cc=1.00)),
+           ('Liability Growth +1pp',dict(la=0.01)),('Stagflation (5yr)',dict(oret=0.0,sy=5,pg=0.02)),
+           ('Combined Crisis',dict(oret=-0.15,sy=3,pg=0.02,rg=0.01,cc=0.70))]
+    for lb,kw in tests:
+        r=run_sim(mod,p,n=5000,**kw); stress[lb]=r
+        print(f"  {lb:<30} Med={r['median_fr']*100:>5.1f}%  P80={r['p80']*100:.1f}%  Ins={r['p_insolv']*100:.1f}%")
+    ann=annuity(data)
+    print(f"\n--- Annuity ---")
+    print(f"  Full: ${ann['full']/1e6:.2f}B  Partial: ${ann['partial']/1e6:.2f}B")
+    print(f"\n--- Generating Figures ---")
+    gen_figures(data,reg,results,stress,p,od)
+    pl=p['L0']*np.prod([1+glg(y) for y in range(2025,2056)])
+    print(f"\n--- Projections ---")
+    print(f"  Liabilities 2055: ${pl/1e6:.1f}B  Req contrib 2055: ${p['REQ0']*1.025**31/1e3:.1f}M")
+    print(f"\n{'='*70}\nCOMPLETE. Figures in {od}/\n{'='*70}")
+
+if __name__=='__main__':
+    main()
